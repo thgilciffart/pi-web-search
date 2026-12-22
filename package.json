@@ -1,7 +1,7 @@
 {
 	"name": "@thgilciffart/pi-websearch",
-	"version": "0.2.1",
-	"description": "Web search tool for the pi coding agent with one web_search tool, 10 providers, automatic fallback, and direct API calls, so a search costs the API price, not model tokens.",
+	"version": "0.3.0",
+	"description": "Web search and URL extraction tools for the pi coding agent: web_search and web_fetch with 7 providers, automatic fallback, direct API calls, and a direct HTTP fallback.",
 	"type": "module",
 	"license": "MIT",
 	"author": "thgilciffart",

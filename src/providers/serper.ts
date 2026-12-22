@@ -5,7 +5,15 @@
  */
 
 import { fetchJson } from "./http.js";
-import { ProviderError, type ProviderConfig, type SearchProvider, type SearchQuery, type WebResult } from "./types.js";
+import {
+	ProviderError,
+	applyDomainOperators,
+	canonicalUrlKey,
+	type ProviderConfig,
+	type SearchProvider,
+	type SearchQuery,
+	type WebResult,
+} from "./types.js";
 
 interface SerperOrganic {
 	position?: number;
@@ -37,19 +45,14 @@ export function createSerperProvider(config: ProviderConfig): SearchProvider {
 		name: "serper",
 		label: "Serper (Google)",
 		envVars: ["SERPER_API_KEY"],
+		usageUrl: "https://serper.dev/dashboard",
 
 		isConfigured() {
 			return Boolean(apiKey);
 		},
 
 		async search(query: SearchQuery, signal?: AbortSignal): Promise<WebResult[]> {
-			let q = query.query;
-			if (query.includeDomains?.length) {
-				q = `(${query.includeDomains.map((d) => `site:${d}`).join(" OR ")}) ${q}`;
-			}
-			for (const domain of query.excludeDomains ?? []) {
-				q = `${q} -site:${domain}`;
-			}
+			const q = applyDomainOperators(query.query, query.includeDomains, query.excludeDomains);
 
 			const body: Record<string, unknown> = {
 				q,
@@ -59,38 +62,40 @@ export function createSerperProvider(config: ProviderConfig): SearchProvider {
 			if (typeof config.gl === "string" && config.gl) body.gl = config.gl;
 			if (typeof config.hl === "string" && config.hl) body.hl = config.hl;
 
+			const isNews = query.topic === "news";
 			const response = await fetchJson<SerperResponse>("serper", {
-				url: "https://google.serper.dev/search",
+				url: isNews ? "https://google.serper.dev/news" : "https://google.serper.dev/search",
 				method: "POST",
 				headers: { "X-API-KEY": apiKey },
 				body,
 				signal,
+				...(query.timeoutMs !== undefined ? { timeoutMs: query.timeoutMs } : {}),
+				...(query.retries !== undefined ? { retries: query.retries } : {}),
 			});
 
-			const organic = (response.organic ?? []).map((result) => ({
+			const mapResult = (result: { title?: string; link?: string; snippet?: string; date?: string }): WebResult => ({
 				title: result.title ?? "",
 				url: result.link ?? "",
 				snippet: result.snippet ?? "",
 				published: result.date,
-			}));
+			});
 
-			// Append news results when there is room, deduplicating by URL.
-			if (response.news?.length && organic.length < query.maxResults) {
-				const seen = new Set(organic.map((r) => r.url));
-				for (const item of response.news) {
-					if (organic.length >= query.maxResults) break;
-					if (!item.link || seen.has(item.link)) continue;
-					seen.add(item.link);
-					organic.push({
-						title: item.title ?? "",
-						url: item.link,
-						snippet: item.snippet ?? "",
-						published: item.date,
-					});
-				}
+			// In news mode the news list is primary; otherwise organic is, with news backfill.
+			const primary = ((isNews ? response.news : response.organic) ?? []).map(mapResult);
+			const backfill = (isNews ? response.organic : response.news) ?? [];
+
+			const seen = new Set(primary.map((result) => canonicalUrlKey(result.url)));
+			const results = [...primary];
+			for (const item of backfill) {
+				if (results.length >= query.maxResults) break;
+				if (!item.link) continue;
+				const key = canonicalUrlKey(item.link);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				results.push(mapResult(item));
 			}
 
-			return organic.slice(0, query.maxResults);
+			return results.slice(0, query.maxResults);
 		},
 	};
 }

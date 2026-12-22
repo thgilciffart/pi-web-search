@@ -7,9 +7,9 @@
  *   "maxResults": 8,
  *   "providers": {
  *     "brave": { "apiKey": "..." },
+ *     "firecrawl": { "apiKey": "..." },
  *     "searxng": { "baseUrl": "http://localhost:8080" },
- *     "parallel": { "apiKey": "...", "mode": "advanced" },
- *     "linkup": { "enabled": false }
+ *     "serper": { "enabled": false }
  *   }
  * }
  *
@@ -17,7 +17,7 @@
  * run, so users can see all options and disable providers with "enabled": false.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PROVIDER_ENV_VARS, PROVIDER_ORDER, type ProviderName } from "./providers/index.js";
@@ -54,8 +54,231 @@ export function globalConfigPath(): string {
 	return join(homedir(), ".pi", "agent", "web-search", "config.json");
 }
 
-function isProviderName(value: string): value is ProviderName {
+/** True when `value` is one of the built-in provider names. */
+export function isProviderName(value: string): value is ProviderName {
 	return (PROVIDER_ORDER as readonly string[]).includes(value);
+}
+
+function validProviderList(): string {
+	return PROVIDER_ORDER.join(", ");
+}
+
+function readConfigObjectForWrite(path: string): Record<string, unknown> {
+	if (!existsSync(path)) return {};
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			return parsed as Record<string, unknown>;
+		}
+	} catch {
+		// Fall through to the explicit error below.
+	}
+	throw new Error(`Config file ${path} is not a valid JSON object; refusing to overwrite it.`);
+}
+
+function writeConfigObject(path: string, data: Record<string, unknown>): void {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, {
+		encoding: "utf8",
+		mode: 0o600,
+	});
+}
+
+/**
+ * Sets the `defaultProvider` field in the config file, preserving every other
+ * key (including `_comment` and per-provider settings).
+ */
+export function setDefaultProvider(
+	provider: ProviderName | "auto",
+	path: string = globalConfigPath(),
+): void {
+	if (provider !== "auto" && !isProviderName(provider)) {
+		throw new Error(
+			`Invalid provider "${String(provider)}". Valid providers: auto, ${validProviderList()}.`,
+		);
+	}
+	ensureConfigFile(path);
+	const data = readConfigObjectForWrite(path);
+	data.defaultProvider = provider;
+	writeConfigObject(path, data);
+}
+
+/**
+ * Enables or disables a provider in the config file, preserving all other
+ * fields and any existing credentials/options for that provider.
+ */
+export function setProviderEnabled(
+	provider: ProviderName,
+	enabled: boolean,
+	path: string = globalConfigPath(),
+): void {
+	if (!isProviderName(provider)) {
+		throw new Error(
+			`Invalid provider "${String(provider)}". Valid providers: ${validProviderList()}.`,
+		);
+	}
+	ensureConfigFile(path);
+	const data = readConfigObjectForWrite(path);
+	const rawProviders = data.providers;
+	const providers: Record<string, unknown> =
+		rawProviders && typeof rawProviders === "object" && !Array.isArray(rawProviders)
+			? (rawProviders as Record<string, unknown>)
+			: {};
+	const rawEntry = providers[provider];
+	const entry: Record<string, unknown> =
+		rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)
+			? (rawEntry as Record<string, unknown>)
+			: {};
+	entry.enabled = enabled;
+	providers[provider] = entry;
+	data.providers = providers;
+	writeConfigObject(path, data);
+}
+
+/**
+ * Sets a provider's API key (or `baseUrl` for SearXNG) in the 0o600 config file,
+ * preserving all other fields and provider options.
+ */
+export function setProviderCredential(
+	provider: ProviderName,
+	value: string,
+	path: string = globalConfigPath(),
+): void {
+	if (!isProviderName(provider)) {
+		throw new Error(
+			`Invalid provider "${String(provider)}". Valid providers: ${validProviderList()}.`,
+		);
+	}
+	const trimmed = value.trim();
+	if (!trimmed) {
+		throw new Error(
+			provider === "searxng" ? "Base URL cannot be empty." : "API key cannot be empty.",
+		);
+	}
+	if (provider === "searxng") {
+		let parsed: URL;
+		try {
+			parsed = new URL(trimmed);
+		} catch {
+			throw new Error(`Invalid SearXNG URL "${trimmed}". Expected http:// or https:// URL.`);
+		}
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+			throw new Error(`Invalid SearXNG URL "${trimmed}". Expected http:// or https:// URL.`);
+		}
+	}
+
+	ensureConfigFile(path);
+	const data = readConfigObjectForWrite(path);
+	const rawProviders = data.providers;
+	const providers: Record<string, unknown> =
+		rawProviders && typeof rawProviders === "object" && !Array.isArray(rawProviders)
+			? (rawProviders as Record<string, unknown>)
+			: {};
+	const rawEntry = providers[provider];
+	const entry: Record<string, unknown> =
+		rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)
+			? (rawEntry as Record<string, unknown>)
+			: {};
+	if (provider === "searxng") {
+		entry.baseUrl = trimmed;
+	} else {
+		entry.apiKey = trimmed;
+	}
+	providers[provider] = entry;
+	data.providers = providers;
+	writeConfigObject(path, data);
+}
+
+/**
+ * Clears a provider's stored API key (or `baseUrl` for SearXNG) in the config file,
+ * preserving `enabled` and any other provider options.
+ */
+export function clearProviderCredential(
+	provider: ProviderName,
+	path: string = globalConfigPath(),
+): void {
+	if (!isProviderName(provider)) {
+		throw new Error(
+			`Invalid provider "${String(provider)}". Valid providers: ${validProviderList()}.`,
+		);
+	}
+	ensureConfigFile(path);
+	const data = readConfigObjectForWrite(path);
+	const rawProviders = data.providers;
+	const providers: Record<string, unknown> =
+		rawProviders && typeof rawProviders === "object" && !Array.isArray(rawProviders)
+			? (rawProviders as Record<string, unknown>)
+			: {};
+	const rawEntry = providers[provider];
+	const entry: Record<string, unknown> =
+		rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)
+			? (rawEntry as Record<string, unknown>)
+			: {};
+	if (provider === "searxng") {
+		entry.baseUrl = "";
+	} else {
+		entry.apiKey = "";
+	}
+	providers[provider] = entry;
+	data.providers = providers;
+	writeConfigObject(path, data);
+}
+
+/** Returns the first active env var name providing credentials for `name`, if any. */
+export function activeEnvVar(name: ProviderName): string | undefined {
+	for (const envVar of PROVIDER_ENV_VARS[name]) {
+		const value = process.env[envVar];
+		if (typeof value === "string" && value.trim()) return envVar;
+	}
+	return undefined;
+}
+
+/**
+ * Returns the raw credential stored in config files (global merged with project)
+ * and any overriding env var name for each provider, without letting env vars
+ * hide whether a config-file value is present.
+ */
+export function inspectProviderCredentials(
+	cwd: string = process.cwd(),
+	globalPath: string = globalConfigPath(),
+): Record<ProviderName, { envVar?: string; configValue?: string }> {
+	const projectPath = resolve(cwd, ".pi", "web-search.json");
+	const global = normalizeProviderConfigs(readJsonFile(globalPath)?.providers);
+	const project = normalizeProviderConfigs(readJsonFile(projectPath)?.providers);
+
+	const result = {} as Record<ProviderName, { envVar?: string; configValue?: string }>;
+	for (const name of PROVIDER_ORDER) {
+		const merged = { ...global[name], ...project[name] };
+		const raw = name === "searxng" ? merged.baseUrl : merged.apiKey;
+		const configValue = typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+		result[name] = {
+			envVar: activeEnvVar(name),
+			configValue,
+		};
+	}
+	return result;
+}
+
+/**
+ * Cheap fingerprint of the two config files: path + mtimeMs + size for each
+ * (or "missing" when a file does not exist). Lets callers detect a config edit
+ * or a cwd change without re-reading and re-parsing the files.
+ */
+export function configFilesFingerprint(
+	cwd: string = process.cwd(),
+	globalPath: string = globalConfigPath(),
+): string {
+	const files = [globalPath, resolve(cwd, ".pi", "web-search.json")];
+	return files
+		.map((path) => {
+			try {
+				const stats = statSync(path);
+				return `${path}:${stats.mtimeMs}:${stats.size}`;
+			} catch {
+				return `${path}:missing`;
+			}
+		})
+		.join("|");
 }
 
 /** True when a provider is explicitly disabled with "enabled": false. */
@@ -179,17 +402,12 @@ export function pickDefaultProvider(
 	if (
 		settings.defaultProvider &&
 		isProviderName(settings.defaultProvider) &&
-		!disabled(settings.defaultProvider)
+		!disabled(settings.defaultProvider) &&
+		configuredNames.includes(settings.defaultProvider)
 	) {
-		const configured = configuredNames.includes(settings.defaultProvider);
-		if (configured || settings.defaultProvider === "duckduckgo") {
-			return settings.defaultProvider;
-		}
+		return settings.defaultProvider;
 	}
-	const firstConfigured = order.find((name) => configuredNames.includes(name));
-	if (firstConfigured) return firstConfigured;
-	// DuckDuckGo needs no credentials, so it is the last-resort default unless disabled.
-	return disabled("duckduckgo") ? undefined : "duckduckgo";
+	return order.find((name) => configuredNames.includes(name));
 }
 
 /** Builds the auto-populated global config template: one entry per provider. */
@@ -197,7 +415,6 @@ function buildConfigTemplate(): Record<string, unknown> {
 	const providers: Record<string, unknown> = {};
 	for (const name of PROVIDER_ORDER) {
 		if (name === "searxng") providers[name] = { enabled: true, baseUrl: "" };
-		else if (name === "duckduckgo") providers[name] = { enabled: true };
 		else providers[name] = { enabled: true, apiKey: "" };
 	}
 	return {

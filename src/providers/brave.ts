@@ -4,7 +4,15 @@
  */
 
 import { fetchJson } from "./http.js";
-import { ProviderError, decodeHtmlEntities, type ProviderConfig, type SearchProvider, type SearchQuery, type WebResult } from "./types.js";
+import {
+	ProviderError,
+	applyDomainOperators,
+	decodeHtmlEntities,
+	type ProviderConfig,
+	type SearchProvider,
+	type SearchQuery,
+	type WebResult,
+} from "./types.js";
 
 interface BraveResult {
 	title?: string;
@@ -16,6 +24,9 @@ interface BraveResult {
 
 interface BraveResponse {
 	web?: {
+		results?: BraveResult[];
+	};
+	news?: {
 		results?: BraveResult[];
 	};
 }
@@ -37,6 +48,7 @@ export function createBraveProvider(config: ProviderConfig): SearchProvider {
 		name: "brave",
 		label: "Brave Search",
 		envVars: ["BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY"],
+		usageUrl: "https://api-dashboard.search.brave.com/app/dashboard",
 
 		isConfigured() {
 			return Boolean(apiKey);
@@ -45,16 +57,11 @@ export function createBraveProvider(config: ProviderConfig): SearchProvider {
 		async search(query: SearchQuery, signal?: AbortSignal): Promise<WebResult[]> {
 			const url = new URL("https://api.search.brave.com/res/v1/web/search");
 			// Brave has no include/exclude domain params; site: operators cover the common case.
-			let q = query.query;
-			if (query.includeDomains?.length) {
-				q = `(${query.includeDomains.map((d) => `site:${d}`).join(" OR ")}) ${q}`;
-			}
-			for (const domain of query.excludeDomains ?? []) {
-				q = `${q} -site:${domain}`;
-			}
+			const q = applyDomainOperators(query.query, query.includeDomains, query.excludeDomains);
 			url.searchParams.set("q", q);
 			url.searchParams.set("count", String(Math.min(query.maxResults, 20)));
-			url.searchParams.set("result_filter", "web");
+			const isNews = query.topic === "news";
+			url.searchParams.set("result_filter", isNews ? "news" : "web");
 			if (query.timeRange) url.searchParams.set("freshness", FRESHNESS[query.timeRange]);
 
 			const response = await fetchJson<BraveResponse>("brave", {
@@ -64,9 +71,15 @@ export function createBraveProvider(config: ProviderConfig): SearchProvider {
 					Accept: "application/json",
 				},
 				signal,
+				...(query.timeoutMs !== undefined ? { timeoutMs: query.timeoutMs } : {}),
+				...(query.retries !== undefined ? { retries: query.retries } : {}),
 			});
 
-			return (response.web?.results ?? []).map((result) => ({
+			const results = isNews
+				? (response.news?.results ?? response.web?.results ?? [])
+				: (response.web?.results ?? []);
+
+			return results.map((result) => ({
 				title: decodeHtmlEntities(result.title ?? ""),
 				url: result.url ?? "",
 				snippet: decodeHtmlEntities(result.description ?? ""),

@@ -5,7 +5,14 @@
  */
 
 import { fetchJson } from "./http.js";
-import { ProviderError, type ProviderConfig, type SearchProvider, type SearchQuery, type WebResult } from "./types.js";
+import {
+	ProviderError,
+	applyDomainOperators,
+	type ProviderConfig,
+	type SearchProvider,
+	type SearchQuery,
+	type WebResult,
+} from "./types.js";
 
 interface SearxngResult {
 	title?: string;
@@ -36,25 +43,21 @@ export function createSearxngProvider(config: ProviderConfig): SearchProvider {
 		name: "searxng",
 		label: "SearXNG",
 		envVars: ["SEARXNG_URL"],
+		usageUrl: baseUrl,
 
 		isConfigured() {
 			return Boolean(baseUrl);
 		},
 
 		async search(query: SearchQuery, signal?: AbortSignal): Promise<WebResult[]> {
-			let q = query.query;
-			for (const domain of query.includeDomains ?? []) {
-				q = `site:${domain} ${q}`;
-			}
-			for (const domain of query.excludeDomains ?? []) {
-				q = `${q} -site:${domain}`;
-			}
+			const q = applyDomainOperators(query.query, query.includeDomains, query.excludeDomains);
 
 			const url = new URL(`${baseUrl}/search`);
 			url.searchParams.set("q", q);
 			url.searchParams.set("format", "json");
 			url.searchParams.set("language", typeof config.language === "string" ? config.language : "auto");
 			if (query.timeRange) url.searchParams.set("time_range", TIME_RANGE[query.timeRange]);
+			if (query.topic === "news") url.searchParams.set("categories", "news");
 
 			const headers: Record<string, string> = {};
 			if (config.apiKey) {
@@ -68,6 +71,8 @@ export function createSearxngProvider(config: ProviderConfig): SearchProvider {
 					url: url.toString(),
 					headers,
 					signal,
+					...(query.timeoutMs !== undefined ? { timeoutMs: query.timeoutMs } : {}),
+					...(query.retries !== undefined ? { retries: query.retries } : {}),
 				});
 			} catch (error) {
 				if (error instanceof ProviderError && error.status === 403) {
